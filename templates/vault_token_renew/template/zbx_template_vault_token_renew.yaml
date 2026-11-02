@@ -1,0 +1,91 @@
+zabbix_export:
+  version: '7.4'
+  template_groups:
+    - uuid: a1f22443037849779b7f138f654c14be
+      name: 'Templates/Applications'
+  templates:
+    - uuid: 4c2d2959e2924773bc7615ace2dc8b07
+      template: 'Template - HashiCorp Vault token renew by HTTP'
+      name: 'HashiCorp Vault token renew by HTTP'
+      description: |
+        Renews the Zabbix monitoring token ({$VAULT.TOKEN}) once a day with
+        POST /v1/auth/token/renew-self, so a periodic token never expires.
+        Works for HashiCorp Vault and OpenBao.
+
+        SETUP:
+          1. Create a periodic, orphan token with the monitoring policy, e.g.
+             vault token create -orphan -policy=zabbix -period=768h -display-name=zabbix
+             (OpenBao: bao token create ...). renew-self is allowed by the default policy.
+          2. Put it in {$VAULT.TOKEN} on the host (or where the official template gets it).
+          3. Link this template to the same hosts as "HashiCorp Vault by HTTP".
+             It uses that template's macros {$VAULT.HOST}, {$VAULT.API.SCHEME}, {$VAULT.API.PORT} and
+             {$VAULT.TOKEN}; it does not define them itself.
+
+        WHAT IS CHECKED:
+          - The renewal has not succeeded for {$VAULT.TOKEN.RENEW.NODATA}
+            (token expired or revoked, Vault sealed or unreachable)
+          - The token lease is shorter than {$VAULT.TOKEN.RENEW.MIN_TTL} after renewal
+            (not a periodic token: it stops at its max TTL and must be replaced)
+
+        Only the lease duration is stored; the response (which contains the token)
+        is reduced by preprocessing before it is saved.
+      groups:
+        - name: 'Templates/Applications'
+      macros:
+        - macro: '{$VAULT.TOKEN.RENEW.NODATA}'
+          value: 3d
+          description: 'Alert when the token has not been renewed for this long (item runs once a day).'
+        - macro: '{$VAULT.TOKEN.RENEW.MIN_TTL}'
+          value: '604800'
+          description: 'Seconds. Alert when the lease after renewal is shorter than this (7 days).'
+      items:
+        - uuid: 7b11ac1c60fc46959e458c31116820fb
+          name: 'Vault: monitoring token lease after renewal'
+          type: HTTP_AGENT
+          key: vault.token.renew_self
+          delay: 1d
+          timeout: 15s
+          history: 90d
+          units: s
+          url: '{$VAULT.API.SCHEME}://{$VAULT.HOST}:{$VAULT.API.PORT}/v1/auth/token/renew-self'
+          request_method: POST
+          post_type: JSON
+          posts: '{}'
+          headers:
+            - name: X-Vault-Token
+              value: '{$VAULT.TOKEN}'
+          status_codes: '200'
+          description: |
+            Renews {$VAULT.TOKEN} and stores the new lease duration (auth.lease_duration).
+            For a periodic token this is the period. A 403 (token expired or revoked) or a
+            sealed Vault makes the item unsupported, and the nodata trigger fires.
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.auth.lease_duration
+          tags:
+            - tag: component
+              value: token
+          triggers:
+            - uuid: f259968175894b9e8593367ce66ab00b
+              expression: 'last(/Template - HashiCorp Vault token renew by HTTP/vault.token.renew_self)<{$VAULT.TOKEN.RENEW.MIN_TTL}'
+              name: 'Vault: monitoring token lease is short after renewal ({ITEM.LASTVALUE1}), not a periodic token?'
+              priority: WARNING
+              description: |
+                The token was renewed, but the lease is shorter than {$VAULT.TOKEN.RENEW.MIN_TTL}s.
+                A non-periodic token stops at its max TTL and cannot be renewed past it.
+                Create a periodic token (-period) and put it in {$VAULT.TOKEN}.
+              tags:
+                - tag: scope
+                  value: notice
+            - uuid: c1389f127df24629baa97411d5c1097c
+              expression: 'nodata(/Template - HashiCorp Vault token renew by HTTP/vault.token.renew_self,{$VAULT.TOKEN.RENEW.NODATA})=1'
+              name: 'Vault: monitoring token not renewed for {$VAULT.TOKEN.RENEW.NODATA}'
+              priority: WARNING
+              description: |
+                renew-self has not succeeded for {$VAULT.TOKEN.RENEW.NODATA}. Check the item's error
+                (403 = token expired or revoked, 503 = sealed). Once a periodic token has expired it
+                cannot be renewed: create a new one and put it in {$VAULT.TOKEN}.
+              tags:
+                - tag: scope
+                  value: availability
