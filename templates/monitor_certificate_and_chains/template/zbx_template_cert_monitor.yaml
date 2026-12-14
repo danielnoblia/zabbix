@@ -21,9 +21,14 @@ zabbix_export:
         WHAT IS CHECKED:
           - Certificate expiry (WARNING at 30 days, HIGH at 14 days, DISASTER if expired)
           - Issuing CA (intermediate) present in TLS handshake chain
+          - Chain order (each certificate followed by its issuer)
           - Hostname/SAN match against monitored FQDN
           - Self-signed certificate detection
           - TLS connection failure (DNS, TCP, handshake)
+
+        For finding the certificate (no triggers): thumbprint (SHA-1), SHA-256
+        fingerprint and serial number of the leaf, as openssl, Windows and
+        FortiGate show them.
       groups:
         - name: 'Templates/Network'
       macros:
@@ -374,6 +379,98 @@ zabbix_export:
             - tag: component
               value: certificate
 
+        - uuid: 0f39eae7634f4242b47cfcaeecd510a6
+          name: 'SSL leaf certificate thumbprint (SHA-1)'
+          type: DEPENDENT
+          key: cert.fingerprint_sha1
+          delay: '0'
+          history: 14d
+          trends: '0'
+          value_type: CHAR
+          description: |
+            SHA-1 fingerprint of the leaf certificate, AB:CD:... as openssl prints it.
+            Windows shows the same value as "Thumbprint" without colons. Use it to find the certificate.
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.leaf_cert.fingerprint_sha1'
+              error_handler: CUSTOM_VALUE
+              error_handler_params: ''
+          master_item:
+            key: 'check_cert_chain.py[{HOST.NAME},{$CERT_PORT}]'
+          tags:
+            - tag: component
+              value: certificate
+
+        - uuid: 804f0f6cdf89458b9d80b4a06f8570f6
+          name: 'SSL leaf certificate fingerprint (SHA-256)'
+          type: DEPENDENT
+          key: cert.fingerprint_sha256
+          delay: '0'
+          history: 14d
+          trends: '0'
+          value_type: CHAR
+          description: |
+            SHA-256 fingerprint of the leaf certificate, AB:CD:... as openssl and FortiGate show it.
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.leaf_cert.fingerprint_sha256'
+              error_handler: CUSTOM_VALUE
+              error_handler_params: ''
+          master_item:
+            key: 'check_cert_chain.py[{HOST.NAME},{$CERT_PORT}]'
+          tags:
+            - tag: component
+              value: certificate
+
+        - uuid: 77822a0a430a4d8ea96627a8783d2e77
+          name: 'SSL certificate chain order'
+          type: DEPENDENT
+          key: cert.chain_ordered
+          delay: '0'
+          history: 7d
+          trends: 90d
+          value_type: UNSIGNED
+          description: |
+            1 = every certificate is followed by its issuer, in the order the server sends them.
+            0 = wrong order (e.g. intermediate and root swapped in a HAProxy PEM file).
+            Browsers reorder the chain, strict clients may fail.
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.chain.chain_ordered'
+              error_handler: CUSTOM_VALUE
+              error_handler_params: '1'
+          master_item:
+            key: 'check_cert_chain.py[{HOST.NAME},{$CERT_PORT}]'
+          tags:
+            - tag: component
+              value: chain
+
+        - uuid: adc8aaa03c784c5e97cb7e84b3a1a226
+          name: 'SSL certificate chain order break'
+          type: DEPENDENT
+          key: cert.chain_order_break
+          delay: '0'
+          history: 7d
+          trends: '0'
+          value_type: FLOAT
+          description: |
+            Index (0 = leaf) of the first certificate that is not the issuer of the one before it.
+            -1 = the order is correct. Compare with "SSL certificate chain path".
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.chain.chain_order_break'
+              error_handler: CUSTOM_VALUE
+              error_handler_params: '-1'
+          master_item:
+            key: 'check_cert_chain.py[{HOST.NAME},{$CERT_PORT}]'
+          tags:
+            - tag: component
+              value: chain
+
         - uuid: 2d5d2feb31764e2a8bd21d1a7eb88de2
           name: 'SSL/TLS protocol version'
           type: DEPENDENT
@@ -479,6 +576,28 @@ zabbix_export:
       dependencies:
         - name: 'SSL certificate check failed for {HOST.NAME}:{$CERT_PORT}'
           expression: 'last(/Template - Certificate and Chain Monitor/cert.status)<>"ok"'
+
+    - uuid: b14a0de5288245d0a4ec252f209fe978
+      expression: 'last(/Template - Certificate and Chain Monitor/cert.chain_ordered)=0 and last(/Template - Certificate and Chain Monitor/cert.status)="ok"'
+      name: 'TLS chain out of order on {HOST.NAME}:{$CERT_PORT}'
+      priority: AVERAGE
+      description: |
+        The server sends the certificate chain in the wrong order: a certificate is not followed by its issuer.
+        Browsers reorder the chain, but strict clients may fail validation.
+
+        The item "SSL certificate chain order break" gives the index (0 = leaf) where the order breaks;
+        "SSL certificate chain path" lists the chain as sent.
+        Usual cause: certificates in the wrong order in the server's PEM file (HAProxy and similar send it in file order).
+      tags:
+        - tag: scope
+          value: security
+      dependencies:
+        - name: 'SSL certificate check failed for {HOST.NAME}:{$CERT_PORT}'
+          expression: 'last(/Template - Certificate and Chain Monitor/cert.status)<>"ok"'
+        - name: 'Issuing CA not sent in TLS chain by {HOST.NAME}:{$CERT_PORT}'
+          expression: 'last(/Template - Certificate and Chain Monitor/cert.issuing_ca_in_chain)=0 and last(/Template - Certificate and Chain Monitor/cert.status)="ok"'
+        - name: 'Incomplete TLS chain on {HOST.NAME}:{$CERT_PORT}'
+          expression: 'last(/Template - Certificate and Chain Monitor/cert.chain_verified)=0 and last(/Template - Certificate and Chain Monitor/cert.status)="ok"'
 
     - uuid: 46590eacdf6d4409ab98b22b67764445
       expression: 'last(/Template - Certificate and Chain Monitor/cert.hostname_match)=0 and last(/Template - Certificate and Chain Monitor/cert.status)="ok" and last(/Template - Certificate and Chain Monitor/cert.is_self_signed)=0'

@@ -6,6 +6,9 @@ Requires: openssl in PATH, Python 3.6+
 
 Usage: check_cert_chain.py <hostname> <port>
 Output: JSON on stdout (always valid JSON, never raw exceptions)
+
+1.1.0: leaf thumbprint (SHA-1) and SHA-256 fingerprint, serial as upper case
+       hex (openssl -serial), chain order check (chain_ordered, chain_order_break)
 """
 
 import os
@@ -18,6 +21,7 @@ import hashlib
 import base64
 from datetime import datetime, timezone
 
+VERSION = "1.1.0"
 CONNECT_TIMEOUT = 15
 
 
@@ -74,10 +78,36 @@ def extract_tls_version(s_client_output):
     return "unknown"
 
 
+def pem_to_der(pem_cert):
+    """Return the DER bytes of a PEM certificate, or b"" if it cannot be decoded."""
+    body = re.sub(r"-----(BEGIN|END) CERTIFICATE-----|\s", "", pem_cert)
+    try:
+        return base64.b64decode(body, validate=True)
+    except (ValueError, TypeError):
+        return b""
+
+
+def format_fingerprint(digest):
+    return ":".join(f"{b:02X}" for b in digest)
+
+
+def check_chain_order(cert_infos):
+    """
+    Return (chain_ordered, chain_order_break). Each certificate must be issued by
+    the next one in the order the server sent them (issuer == next subject).
+    chain_order_break is the index of the first certificate that is not the issuer
+    of the one before it, or -1 when the order is correct.
+    """
+    for i in range(len(cert_infos) - 1):
+        if cert_infos[i].get("issuer") != cert_infos[i + 1].get("subject"):
+            return 0, i + 1
+    return 1, -1
+
+
 def parse_cert(pem_cert):
     """Parse a single PEM certificate via openssl x509 -text."""
     stdout, _, _ = run_openssl(
-        ["x509", "-text", "-noout", "-nameopt", "RFC2253,sep_comma_plus"],
+        ["x509", "-text", "-noout", "-serial", "-nameopt", "RFC2253,sep_comma_plus"],
         stdin_bytes=pem_cert.encode(),
     )
 
@@ -89,13 +119,16 @@ def parse_cert(pem_cert):
     m = re.search(r"Issuer:\s*(.+)", stdout)
     info["issuer"] = m.group(1).strip() if m else ""
 
-    # Serial number may span multiple lines with colon-separated hex
-    m = re.search(r"Serial Number:\s*\n\s*(.+)", stdout)
-    if m:
-        info["serial"] = m.group(1).strip().replace(":", "")
-    else:
-        m = re.search(r"Serial Number:\s*([0-9a-fA-F:]+)", stdout)
-        info["serial"] = m.group(1).strip().replace(":", "") if m else ""
+    # Serial as upper case hex with even length, as openssl, FortiGate and
+    # Windows show it (the -text output is lower case, or decimal for short serials)
+    m = re.search(r"^serial=([0-9A-Fa-f]+)\s*$", stdout, re.MULTILINE)
+    info["serial"] = m.group(1).upper() if m else ""
+
+    # Fingerprints of the DER encoding, AB:CD:... as openssl prints them.
+    # SHA-1 is what Windows calls "Thumbprint" (shown there without colons).
+    der = pem_to_der(pem_cert)
+    info["fingerprint_sha1"] = format_fingerprint(hashlib.sha1(der).digest()) if der else ""
+    info["fingerprint_sha256"] = format_fingerprint(hashlib.sha256(der).digest()) if der else ""
 
     m = re.search(r"Not Before\s*:\s*(.+)", stdout)
     if m:
@@ -319,6 +352,10 @@ def main():
         # Returns 0 if the chain is broken (missing intermediate like Root YR / Root YE).
         chain_verified = verify_chain(pem_certs, cert_infos, s_client_out)
 
+        # Chain order: servers such as HAProxy send the chain in file order.
+        # Browsers reorder, strict clients may fail.
+        chain_ordered, chain_order_break = check_chain_order(cert_infos)
+
         # Chain path (human-readable summary)
         chain_path = []
         for i, cert in enumerate(cert_infos):
@@ -332,6 +369,7 @@ def main():
 
         result = {
             "status": "ok",
+            "script_version": VERSION,
             "hostname": hostname,
             "port": port,
             "tls_version": tls_version,
@@ -347,11 +385,15 @@ def main():
                 "is_expired": leaf.get("is_expired", 1),
                 "is_self_signed": leaf.get("is_self_signed", 0),
                 "spki_pin": leaf.get("spki_pin", ""),
+                "fingerprint_sha1": leaf.get("fingerprint_sha1", ""),
+                "fingerprint_sha256": leaf.get("fingerprint_sha256", ""),
             },
             "chain": {
                 "depth": depth,
                 "issuing_ca_in_chain": issuing_ca_in_chain,
                 "chain_verified": chain_verified,
+                "chain_ordered": chain_ordered,
+                "chain_order_break": chain_order_break,
                 "path": chain_path,
                 "certs": [
                     {
@@ -362,6 +404,9 @@ def main():
                         "days_remaining": c.get("days_remaining", 0),
                         "is_ca": c.get("is_ca", 0),
                         "is_self_signed": c.get("is_self_signed", 0),
+                        "serial": c.get("serial", ""),
+                        "fingerprint_sha1": c.get("fingerprint_sha1", ""),
+                        "fingerprint_sha256": c.get("fingerprint_sha256", ""),
                     }
                     for i, c in enumerate(cert_infos)
                 ],
