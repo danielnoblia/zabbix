@@ -7,6 +7,7 @@ Requires: openssl in PATH, Python 3.6+
 Usage: check_cert_chain.py <hostname> <port>
 Output: JSON on stdout (always valid JSON, never raw exceptions)
 
+1.1.1: a self-signed certificate is a trust anchor only if it is a CA
 1.1.0: leaf thumbprint (SHA-1) and SHA-256 fingerprint, serial as upper case
        hex (openssl -serial), chain order check (chain_ordered, chain_order_break)
 """
@@ -21,7 +22,7 @@ import hashlib
 import base64
 from datetime import datetime, timezone
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 CONNECT_TIMEOUT = 15
 
 
@@ -218,7 +219,10 @@ def verify_chain(pem_certs, cert_infos, s_client_output):
         return 0
 
     trust_anchor_pems = [
-        pem_certs[i] for i, c in enumerate(cert_infos) if c.get("is_self_signed")
+        # Only a self-signed CA is a trust anchor: a self-signed server
+        # certificate must not verify itself (same fix as the CheckMK check)
+        pem_certs[i] for i, c in enumerate(cert_infos)
+        if c.get("is_self_signed") and c.get("is_ca")
     ]
     intermediate_pems = [
         pem_certs[i] for i, c in enumerate(cert_infos)
