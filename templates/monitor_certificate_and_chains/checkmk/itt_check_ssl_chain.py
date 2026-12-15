@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
-check_cert_chain_cmk.py - SSL/TLS certificate and chain check (CheckMK/Nagios compatible)
+itt_check_ssl_chain.py - SSL/TLS certificate and chain check (CheckMK/Nagios compatible)
 Requires: openssl in PATH, Python 3.6+
 
 SETUP (CheckMK):
   1. Copy to ~/local/lib/nagios/plugins/ on the CheckMK site server
-  2. chmod +x check_cert_chain_cmk.py
+  2. chmod +x itt_check_ssl_chain.py
   3. In CheckMK Setup: add as "Classical active check" on the relevant host
-     Command: check_cert_chain_cmk.py -H $HOSTADDRESS$ -p 443
+     Command: itt_check_ssl_chain.py -H $HOSTADDRESS$ -p 443
 
-Usage: check_cert_chain_cmk.py -H <hostname> [-i <ip>] [-p <port>] [-w <warn_days>] [-c <crit_days>] [-s <spki_pin>]
+Usage: itt_check_ssl_chain.py -H <hostname> [-i <ip>] [-p <port>] [-w <warn_days>] [-c <crit_days>] [-s <spki_pin>]
 
 Exit codes: 0=OK, 1=WARNING, 2=CRITICAL, 3=UNKNOWN
 """
@@ -87,7 +87,7 @@ def parse_cert(pem_cert):
     )
 
     info = {}
-    info["thumbprint"] = thumbprint.split("=")[1]
+    info["thumbprint"] = thumbprint.split("=", 1)[1].strip() if "=" in thumbprint else ""
     m = re.search(r"Subject:\s*(.+)", stdout)
     info["subject"] = m.group(1).strip() if m else ""
 
@@ -248,8 +248,8 @@ def main():
     )
     parser.add_argument("-H", "--hostname", required=True, help="Hostname to check")
     parser.add_argument("-p", "--port", type=int, default=443, help="TCP port (default: 443)")
-    parser.add_argument("-w", "--warning", type=int, default=14, help="Warning days before expiry (default: 30)")
-    parser.add_argument("-c", "--critical", type=int, default=7, help="Critical days before expiry (default: 14)")
+    parser.add_argument("-w", "--warning", type=int, default=14, help="Warning days before expiry (default: 14)")
+    parser.add_argument("-c", "--critical", type=int, default=7, help="Critical days before expiry (default: 7)")
     parser.add_argument("-s", "--spki-pin", default="", help="Expected SHA-256 SPKI pin (base64). Leave empty to disable pin check.")
     parser.add_argument("-l", "--level", type=str, default='WARNING', choices=['OK', 'WARNING', 'CRITICAL', 'UNKNOWN'], help="Default level for chain/hostname/self-signed findings (default WARNING)")
     parser.add_argument("-i", "--ip", type=str, default='', help="IP Address")
@@ -381,13 +381,15 @@ def main():
             f"Chain verified:     {'Yes' if chain_verified else 'NO - chain incomplete or unverifiable'}",
             f"Hostname match:     {'Yes' if hostname_match else 'NO - mismatch'}",
             f"SPKI pin:           {spki_pin or 'unavailable'}",
+        ]
+        if spki_pin_mismatch:
+            details.append(f"  Expected pin:     {expected_spki_pin}")
+        details += [
             f"Chain Order:        {'Chain incorrect' if wrong_order else 'Chain correct'}",
             f"Thumbprint (SHA-1): {thumb_print}",
             "",
             "Certificate path:",
         ]
-        if spki_pin_mismatch:
-            details.append(f"  Expected pin:    {expected_spki_pin}")
         for i, cert in enumerate(cert_infos):
             role = "leaf" if i == 0 else ("root" if cert.get("is_self_signed") else "intermediate")
             days = cert.get("days_remaining", "?")
