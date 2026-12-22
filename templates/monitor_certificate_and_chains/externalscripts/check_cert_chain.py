@@ -7,6 +7,9 @@ Requires: openssl in PATH, Python 3.6+
 Usage: check_cert_chain.py <hostname> <port>
 Output: JSON on stdout (always valid JSON, never raw exceptions)
 
+1.3.0: tls13_aes256 - when the server speaks TLS 1.3, a second handshake offering only
+       TLS_AES_256_GCM_SHA384 (1 ok, 0 failed, -1 not tested); FortiOS before 7.4.13 fails it on
+       SSL-offload VIPs with ECDSA certificates
 1.2.0: a TLS error after the certificates arrived (handshake_error) gives status "error" with
        the certificate data kept; handshake_ok and openssl_exit in the JSON
 1.1.1: a self-signed certificate is a trust anchor only if it is a CA
@@ -24,7 +27,7 @@ import hashlib
 import base64
 from datetime import datetime, timezone
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 CONNECT_TIMEOUT = 15
 
 
@@ -75,6 +78,24 @@ def handshake_error(stderr):
         if reason.strip().lower() not in _BENIGN_SSL_ERRORS:
             return f"TLS handshake failed: {reason.strip()} ({func.strip()})"
     return ""
+
+
+# A second handshake offering only TLS_AES_256_GCM_SHA384 (TLS 1.3). Lab 2026-12-22, FortiOS 7.4.3,
+# server-load-balance VIP: with any ECDSA certificate (P-256 and P-384) the FortiGate never offers
+# AES-256-GCM in TLS 1.3 and closes the connection; with RSA it does. Normal clients fall back to
+# ChaCha20/AES-128, so the first handshake looks fine - clients that accept only AES-256 fail.
+# Fixed in FortiOS 7.4.13 / 7.6.8 / 8.0.1.
+def tls13_aes256_ok(host, port, servername):
+    """1 when a TLS 1.3 handshake with only TLS_AES_256_GCM_SHA384 succeeds, else 0."""
+    try:
+        stdout, _stderr, _code = run_openssl(
+            ["s_client", "-connect", f"{host}:{port}", "-servername", servername,
+             "-tls1_3", "-ciphersuites", "TLS_AES_256_GCM_SHA384"],
+            stdin_bytes=b"\n",
+        )
+    except TimeoutError:
+        return 0
+    return 1 if re.search(r"Cipher is TLS_AES_256_GCM_SHA384", stdout) else 0
 
 
 def extract_pem_certs(s_client_output):
@@ -390,6 +411,7 @@ def main():
             })
 
         tls_error = handshake_error(s_client_err)
+        aes256 = tls13_aes256_ok(hostname, port, hostname) if tls_version == "TLSv1.3" and not tls_error else -1
         result = {
             "status": "error" if tls_error else "ok",
             "script_version": VERSION,
@@ -398,6 +420,7 @@ def main():
             "tls_version": tls_version,
             "handshake_ok": 0 if tls_error else 1,
             "openssl_exit": s_client_code,
+            "tls13_aes256": aes256,
             "leaf_cert": {
                 "subject": leaf.get("subject", ""),
                 "issuer": leaf.get("issuer", ""),

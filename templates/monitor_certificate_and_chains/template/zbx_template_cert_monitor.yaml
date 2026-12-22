@@ -25,6 +25,7 @@ zabbix_export:
           - Hostname/SAN match against monitored FQDN
           - Self-signed certificate detection
           - TLS connection failure (DNS, TCP, handshake)
+          - TLS 1.3 without AES-256-GCM (WARNING, script 1.3.0; FortiOS before 7.4.13 with an ECDSA certificate on an SSL-offload VIP)
 
         For finding the certificate (no triggers): thumbprint (SHA-1), SHA-256
         fingerprint and serial number of the leaf, as openssl, Windows and
@@ -41,6 +42,9 @@ zabbix_export:
         - macro: '{$CERT_EXPIRY_CRIT_DAYS}'
           value: '14'
           description: 'Days remaining before HIGH trigger fires.'
+        - macro: '{$CERT_TLS13_AES256_CHECK}'
+          value: '1'
+          description: 'Set to 0 to disable the TLS 1.3 AES-256-GCM warning for this host.'
         - macro: '{$CERT_SPKI_PIN}'
           value: ''
           description: 'Expected SHA-256 SPKI pin (base64) for the leaf certificate public key. Leave empty to disable SPKI pin monitoring. Set to the value of the cert.spki_pin item to activate — trigger fires if the pin changes.'
@@ -288,6 +292,31 @@ zabbix_export:
             - tag: component
               value: chain
 
+        - uuid: dcb2e67f16754aca9e49ccfb4d5f9e44
+          name: 'TLS 1.3 AES-256-GCM handshake'
+          type: DEPENDENT
+          key: cert.tls13_aes256
+          delay: '0'
+          history: 7d
+          trends: 90d
+          value_type: FLOAT
+          description: |
+            Script 1.3.0. When the server speaks TLS 1.3, a second handshake offering only TLS_AES_256_GCM_SHA384.
+            1 = it succeeded, 0 = it failed, -1 = not tested (no TLS 1.3 or the first handshake failed).
+            0 is seen on FortiOS before 7.4.13 with an ECDSA certificate on an SSL-offload (server-load-balance) VIP:
+            browsers fall back to ChaCha20/AES-128, clients that accept only AES-256 cannot connect.
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.tls13_aes256'
+              error_handler: CUSTOM_VALUE
+              error_handler_params: '-1'
+          master_item:
+            key: 'check_cert_chain.py[{HOST.NAME},{$CERT_PORT}]'
+          tags:
+            - tag: component
+              value: tls
+
         - uuid: d980c1fd18f14b54b881a98282750653
           name: 'SSL certificate chain verified'
           type: DEPENDENT
@@ -501,6 +530,18 @@ zabbix_export:
       tags:
         - tag: scope
           value: availability
+
+    - uuid: 12a862ce21ee4fa181876f1a53e51355
+      expression: 'last(/Template - Certificate and Chain Monitor/cert.tls13_aes256)=0 and {$CERT_TLS13_AES256_CHECK}=1 and last(/Template - Certificate and Chain Monitor/cert.status)="ok"'
+      name: 'TLS 1.3 without AES-256-GCM on {HOST.NAME}:{$CERT_PORT}'
+      priority: WARNING
+      description: 'The server speaks TLS 1.3 but a handshake offering only TLS_AES_256_GCM_SHA384 failed. Browsers still connect (ChaCha20/AES-128); clients that require AES-256 do not. Seen on FortiOS before 7.4.13 with an ECDSA certificate on an SSL-offload VIP - use an RSA certificate or upgrade. Disable per host with {$CERT_TLS13_AES256_CHECK}=0.'
+      tags:
+        - tag: scope
+          value: availability
+      dependencies:
+        - name: 'SSL certificate check failed for {HOST.NAME}:{$CERT_PORT}'
+          expression: 'last(/Template - Certificate and Chain Monitor/cert.status)<>"ok"'
 
     - uuid: ec9fc9825ab9422da74c8896bad4dec6
       expression: 'last(/Template - Certificate and Chain Monitor/cert.is_expired)=1 and last(/Template - Certificate and Chain Monitor/cert.status)="ok"'

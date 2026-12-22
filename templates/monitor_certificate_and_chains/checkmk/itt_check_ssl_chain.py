@@ -13,6 +13,8 @@ Usage: itt_check_ssl_chain.py -H <hostname> [-i <ip>] [-p <port>] [-w <warn_days
 
 Exit codes: 0=OK, 1=WARNING, 2=CRITICAL, 3=UNKNOWN
 
+1.2.0: WARNING when the server speaks TLS 1.3 but a handshake offering only TLS_AES_256_GCM_SHA384
+       fails (FortiOS before 7.4.13, SSL-offload VIP with an ECDSA certificate); --no-aes256-check
 1.1.0: a TLS error after the certificates arrived (e.g. "wrong curve") is CRITICAL - before, the
        check only looked at the certificates and said OK while strict clients could not connect
 """
@@ -27,7 +29,7 @@ import hashlib
 import base64
 from datetime import datetime, timezone
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 CONNECT_TIMEOUT = 15
 
 STATE_OK = 0
@@ -77,6 +79,24 @@ def handshake_error(stderr):
         if reason.strip().lower() not in _BENIGN_SSL_ERRORS:
             return f"TLS handshake failed: {reason.strip()} ({func.strip()})"
     return ""
+
+
+# A second handshake offering only TLS_AES_256_GCM_SHA384 (TLS 1.3). Lab 2026-12-22, FortiOS 7.4.3,
+# server-load-balance VIP: with any ECDSA certificate (P-256 and P-384) the FortiGate never offers
+# AES-256-GCM in TLS 1.3 and closes the connection; with RSA it does. Normal clients fall back to
+# ChaCha20/AES-128, so the first handshake looks fine - clients that accept only AES-256 fail.
+# Fixed in FortiOS 7.4.13 / 7.6.8 / 8.0.1.
+def tls13_aes256_ok(host, port, servername):
+    """1 when a TLS 1.3 handshake with only TLS_AES_256_GCM_SHA384 succeeds, else 0."""
+    try:
+        stdout, _stderr, _code = run_openssl(
+            ["s_client", "-connect", f"{host}:{port}", "-servername", servername,
+             "-tls1_3", "-ciphersuites", "TLS_AES_256_GCM_SHA384"],
+            stdin_bytes=b"\n",
+        )
+    except TimeoutError:
+        return 0
+    return 1 if re.search(r"Cipher is TLS_AES_256_GCM_SHA384", stdout) else 0
 
 
 def extract_pem_certs(output):
@@ -273,6 +293,7 @@ def main():
     parser.add_argument("-s", "--spki-pin", default="", help="Expected SHA-256 SPKI pin (base64). Leave empty to disable pin check.")
     parser.add_argument("-l", "--level", type=str, default='WARNING', choices=['OK', 'WARNING', 'CRITICAL', 'UNKNOWN'], help="Default level for chain/hostname/self-signed findings (default WARNING)")
     parser.add_argument("-i", "--ip", type=str, default='', help="IP Address")
+    parser.add_argument("--no-aes256-check", action="store_true", help="Skip the TLS 1.3 AES-256-GCM handshake")
     args = parser.parse_args()
     if len(args.ip) > 4:
         ip = args.ip
@@ -345,6 +366,13 @@ def main():
             issues.append(tls_error)
             state = STATE_CRITICAL
 
+        aes256 = -1
+        if tls_version == "TLSv1.3" and not tls_error and not args.no_aes256_check:
+            aes256 = tls13_aes256_ok(ip, port, hostname)
+            if not aes256:
+                issues.append("TLS 1.3 without AES-256-GCM (clients that require it cannot connect)")
+                state = max(state, STATE_WARNING)
+
         if is_expired:
             issues.append(f"certificate EXPIRED ({abs(days_remaining)} days ago)")
             state = STATE_CRITICAL
@@ -385,6 +413,7 @@ def main():
             f"hostname_match={1 if hostname_match else 0};;;;",
             f"chain_depth={depth};;;;",
             f"handshake_ok={0 if tls_error else 1};;;;",
+            f"tls13_aes256={aes256};;;;",
         ]
 
         # Summary line
@@ -403,6 +432,7 @@ def main():
             f"Expires:            {leaf.get('not_after', 'unknown')} ({days_remaining} days)",
             f"TLS version:        {tls_version}",
             f"Handshake:          {tls_error or 'OK'}",
+            f"TLS 1.3 AES-256:    {({1: 'OK', 0: 'NOT OFFERED', -1: 'not tested'})[aes256]}",
             f"Chain depth:        {depth}",
             f"Issuing CA present: {'Yes' if issuing_ca_in_chain else 'NO - missing from handshake'}",
             f"Chain verified:     {'Yes' if chain_verified else 'NO - chain incomplete or unverifiable'}",

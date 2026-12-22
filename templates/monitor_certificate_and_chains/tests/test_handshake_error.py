@@ -108,3 +108,64 @@ def test_checkmk_eof_after_handshake_is_not_a_finding(fake_s_client, capsys, mon
     code, out = checkmk(fake_s_client, capsys, monkeypatch, EOF_AFTER_HANDSHAKE, 0)
     assert code == 0 and "handshake failed" not in out.splitlines()[0].split("|")[0].lower()
     assert "Handshake:          OK" in out
+
+
+# TLS 1.3 AES-256-GCM probe (lab 2026-12-22: FortiOS 7.4.3 SSL-offload VIP with an ECDSA certificate
+# offers ChaCha20/AES-128 but never AES-256-GCM in TLS 1.3 and closes the connection).
+NO_AES256 = ("CONNECTED(00000006)\n---\nno peer certificate available\n---\nNew, (NONE), Cipher is (NONE)\n")
+
+
+@pytest.fixture
+def no_aes256(monkeypatch):
+    def install(mod):
+        first = mod.run_openssl
+
+        def run(args, stdin_bytes=None):
+            if args[0] == "s_client" and "-tls1_3" in args:
+                assert args[args.index("-ciphersuites") + 1] == "TLS_AES_256_GCM_SHA384"
+                return NO_AES256, EOF_AFTER_HANDSHAKE, 1
+            return first(args, stdin_bytes)
+        monkeypatch.setattr(mod, "run_openssl", run)
+    return install
+
+
+def test_zabbix_aes256_ok_when_offered(fake_s_client, capsys, monkeypatch):
+    r = zabbix(fake_s_client, capsys, monkeypatch, "", 0)
+    assert r["tls13_aes256"] == 1 and r["status"] == "ok"
+
+
+def test_zabbix_aes256_missing_is_reported_not_an_error(fake_s_client, no_aes256, capsys, monkeypatch):
+    mod = load("externalscripts/check_cert_chain.py", "check_cert_chain")
+    fake_s_client(mod, "", 0)
+    no_aes256(mod)
+    monkeypatch.setattr("sys.argv", ["check_cert_chain.py", HOST, "443"])
+    mod.main()
+    r = json.loads(capsys.readouterr().out)
+    assert r["tls13_aes256"] == 0 and r["status"] == "ok" and r["handshake_ok"] == 1
+
+
+def test_zabbix_aes256_not_tested_after_a_handshake_error(fake_s_client, capsys, monkeypatch):
+    r = zabbix(fake_s_client, capsys, monkeypatch, WRONG_CURVE, 1)
+    assert r["tls13_aes256"] == -1
+
+
+def checkmk_no_aes256(fake_s_client, no_aes256, capsys, monkeypatch, *extra):
+    mod = load("checkmk/itt_check_ssl_chain.py", "itt_check_ssl_chain")
+    fake_s_client(mod, "", 0)
+    no_aes256(mod)
+    monkeypatch.setattr("sys.argv", ["itt_check_ssl_chain.py", "-H", HOST, *extra])
+    with pytest.raises(SystemExit) as e:
+        mod.main()
+    return e.value.code, capsys.readouterr().out
+
+
+def test_checkmk_aes256_missing_is_a_warning(fake_s_client, no_aes256, capsys, monkeypatch):
+    code, out = checkmk_no_aes256(fake_s_client, no_aes256, capsys, monkeypatch)
+    assert code == 1
+    assert "TLS 1.3 without AES-256-GCM" in out.splitlines()[0]
+    assert "tls13_aes256=0" in out and "TLS 1.3 AES-256:    NOT OFFERED" in out
+
+
+def test_checkmk_aes256_check_can_be_switched_off(fake_s_client, no_aes256, capsys, monkeypatch):
+    code, out = checkmk_no_aes256(fake_s_client, no_aes256, capsys, monkeypatch, "--no-aes256-check")
+    assert code == 0 and "TLS 1.3 AES-256:    not tested" in out
