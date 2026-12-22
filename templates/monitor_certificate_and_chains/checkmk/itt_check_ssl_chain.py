@@ -12,6 +12,9 @@ SETUP (CheckMK):
 Usage: itt_check_ssl_chain.py -H <hostname> [-i <ip>] [-p <port>] [-w <warn_days>] [-c <crit_days>] [-s <spki_pin>]
 
 Exit codes: 0=OK, 1=WARNING, 2=CRITICAL, 3=UNKNOWN
+
+1.1.0: a TLS error after the certificates arrived (e.g. "wrong curve") is CRITICAL - before, the
+       check only looked at the certificates and said OK while strict clients could not connect
 """
 
 import os
@@ -24,6 +27,7 @@ import hashlib
 import base64
 from datetime import datetime, timezone
 
+VERSION = "1.1.0"
 CONNECT_TIMEOUT = 15
 
 STATE_OK = 0
@@ -57,6 +61,22 @@ def fetch_server_chain(ip, hostname, port):
         stdin_bytes=b"\n",
     )
     return stdout, stderr
+
+
+# A TLS error from openssl after the certificates arrived (e.g. 2026-12: FortiGate signed with the
+# wrong curve for a P-384 key - "tls12_check_peer_sigalg:wrong curve"). The chain looks fine, but
+# strict clients cannot connect. "unexpected eof while reading" comes after a successful handshake
+# when the server closes without close_notify - harmless, not a failure.
+_SSL_ERROR = re.compile(r"^[0-9A-Fa-f]+:error:[0-9A-Fa-f]+:SSL routines:([^:]*):([^:\n]*)", re.M)
+_BENIGN_SSL_ERRORS = ("unexpected eof while reading",)
+
+
+def handshake_error(stderr):
+    """'TLS handshake failed: <reason> (<function>)' when openssl reported a TLS error, else ''."""
+    for func, reason in _SSL_ERROR.findall(stderr or ""):
+        if reason.strip().lower() not in _BENIGN_SSL_ERRORS:
+            return f"TLS handshake failed: {reason.strip()} ({func.strip()})"
+    return ""
 
 
 def extract_pem_certs(output):
@@ -320,6 +340,11 @@ def main():
 
         # Evaluate issues, worst state wins
 
+        tls_error = handshake_error(s_client_err)
+        if tls_error:
+            issues.append(tls_error)
+            state = STATE_CRITICAL
+
         if is_expired:
             issues.append(f"certificate EXPIRED ({abs(days_remaining)} days ago)")
             state = STATE_CRITICAL
@@ -359,6 +384,7 @@ def main():
             f"chain_verified={1 if chain_verified else 0};;;;",
             f"hostname_match={1 if hostname_match else 0};;;;",
             f"chain_depth={depth};;;;",
+            f"handshake_ok={0 if tls_error else 1};;;;",
         ]
 
         # Summary line
@@ -376,6 +402,7 @@ def main():
             f"Issuer:             {get_cn(leaf.get('issuer', ''))}",
             f"Expires:            {leaf.get('not_after', 'unknown')} ({days_remaining} days)",
             f"TLS version:        {tls_version}",
+            f"Handshake:          {tls_error or 'OK'}",
             f"Chain depth:        {depth}",
             f"Issuing CA present: {'Yes' if issuing_ca_in_chain else 'NO - missing from handshake'}",
             f"Chain verified:     {'Yes' if chain_verified else 'NO - chain incomplete or unverifiable'}",
@@ -387,6 +414,7 @@ def main():
         details += [
             f"Chain Order:        {'Chain incorrect' if wrong_order else 'Chain correct'}",
             f"Thumbprint (SHA-1): {thumb_print}",
+            f"Check version:      {VERSION}",
             "",
             "Certificate path:",
         ]

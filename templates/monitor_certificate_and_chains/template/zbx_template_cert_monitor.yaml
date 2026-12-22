@@ -497,7 +497,7 @@ zabbix_export:
       expression: 'last(/Template - Certificate and Chain Monitor/cert.status)<>"ok"'
       name: 'SSL certificate check failed for {HOST.NAME}:{$CERT_PORT}'
       priority: HIGH
-      description: 'The external check script could not connect to or negotiate TLS with {$CERT_HOSTNAME}:{$CERT_PORT}. See cert.error item for details.'
+      description: 'The external check script could not connect to or negotiate TLS with {$CERT_HOSTNAME}:{$CERT_PORT}, or the TLS handshake failed after the certificates arrived (script 1.2.0, e.g. "wrong curve" - strict clients cannot connect). See cert.error item for details.'
       tags:
         - tag: scope
           value: availability

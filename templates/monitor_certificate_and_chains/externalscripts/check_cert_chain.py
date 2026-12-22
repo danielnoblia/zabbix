@@ -7,6 +7,8 @@ Requires: openssl in PATH, Python 3.6+
 Usage: check_cert_chain.py <hostname> <port>
 Output: JSON on stdout (always valid JSON, never raw exceptions)
 
+1.2.0: a TLS error after the certificates arrived (handshake_error) gives status "error" with
+       the certificate data kept; handshake_ok and openssl_exit in the JSON
 1.1.1: a self-signed certificate is a trust anchor only if it is a CA
 1.1.0: leaf thumbprint (SHA-1) and SHA-256 fingerprint, serial as upper case
        hex (openssl -serial), chain order check (chain_ordered, chain_order_break)
@@ -22,7 +24,7 @@ import hashlib
 import base64
 from datetime import datetime, timezone
 
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 CONNECT_TIMEOUT = 15
 
 
@@ -47,7 +49,7 @@ def run_openssl(args, stdin_bytes=None):
 
 def fetch_server_chain(hostname, port):
     """Connect to server and retrieve all presented PEM certificates plus metadata."""
-    stdout, stderr, _ = run_openssl(
+    stdout, stderr, code = run_openssl(
         [
             "s_client",
             "-connect", f"{hostname}:{port}",
@@ -56,7 +58,23 @@ def fetch_server_chain(hostname, port):
         ],
         stdin_bytes=b"\n",
     )
-    return stdout, stderr
+    return stdout, stderr, code
+
+
+# A TLS error from openssl after the certificates arrived (e.g. 2026-12: FortiGate signed with the
+# wrong curve for a P-384 key - "tls12_check_peer_sigalg:wrong curve"). The chain looks fine, but
+# strict clients cannot connect. "unexpected eof while reading" comes after a successful handshake
+# when the server closes without close_notify - harmless, not a failure.
+_SSL_ERROR = re.compile(r"^[0-9A-Fa-f]+:error:[0-9A-Fa-f]+:SSL routines:([^:]*):([^:\n]*)", re.M)
+_BENIGN_SSL_ERRORS = ("unexpected eof while reading",)
+
+
+def handshake_error(stderr):
+    """'TLS handshake failed: <reason> (<function>)' when openssl reported a TLS error, else ''."""
+    for func, reason in _SSL_ERROR.findall(stderr or ""):
+        if reason.strip().lower() not in _BENIGN_SSL_ERRORS:
+            return f"TLS handshake failed: {reason.strip()} ({func.strip()})"
+    return ""
 
 
 def extract_pem_certs(s_client_output):
@@ -323,7 +341,7 @@ def main():
         sys.exit(0)
 
     try:
-        s_client_out, s_client_err = fetch_server_chain(hostname, port)
+        s_client_out, s_client_err, s_client_code = fetch_server_chain(hostname, port)
         pem_certs = extract_pem_certs(s_client_out)
 
         if not pem_certs:
@@ -371,12 +389,15 @@ def main():
                 "is_self_signed": cert.get("is_self_signed", 0),
             })
 
+        tls_error = handshake_error(s_client_err)
         result = {
-            "status": "ok",
+            "status": "error" if tls_error else "ok",
             "script_version": VERSION,
             "hostname": hostname,
             "port": port,
             "tls_version": tls_version,
+            "handshake_ok": 0 if tls_error else 1,
+            "openssl_exit": s_client_code,
             "leaf_cert": {
                 "subject": leaf.get("subject", ""),
                 "issuer": leaf.get("issuer", ""),
@@ -417,6 +438,8 @@ def main():
             },
         }
 
+        if tls_error:
+            result["error"] = tls_error
         print(json.dumps(result))
 
     except TimeoutError as e:
